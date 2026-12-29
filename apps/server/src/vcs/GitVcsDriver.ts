@@ -3132,6 +3132,9 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           .pipe(Effect.orElseSucceed(() => true)));
       if (!hasSubmodules) return range;
       // A submodule that cannot be captured drops its ref, so restore leaves it alone.
+      // Over the limit refuses the whole checkpoint, as in the root, so the caller can say so.
+      const skipSubmodule = (cwd: string) => (cause: unknown) =>
+        Effect.logWarning("submodule checkpoint capture failed", { cwd, cause });
       yield* listSubmodules(input.cwd).pipe(
         Effect.flatMap((submodules) =>
           Effect.forEach(
@@ -3144,21 +3147,30 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
                   ...(input.anySize ? { anySize: true } : {}),
                 })
                 .pipe(
-                  Effect.catch((cause) =>
-                    Effect.logWarning("submodule checkpoint capture failed", { cwd, cause }).pipe(
-                      Effect.andThen(
-                        checkpoints
-                          .deleteCheckpointRefs({ cwd, checkpointRefs: [input.checkpointRef] })
-                          .pipe(Effect.ignore),
+                  Effect.catchIf(
+                    (cause) => cause._tag !== "VcsCheckpointSizeLimitError",
+                    (cause) =>
+                      skipSubmodule(cwd)(cause).pipe(
+                        Effect.andThen(
+                          checkpoints
+                            .deleteCheckpointRefs({ cwd, checkpointRefs: [input.checkpointRef] })
+                            .pipe(Effect.ignore),
+                        ),
                       ),
-                    ),
                   ),
                 ),
             { discard: true },
           ),
         ),
-        Effect.catch((cause) =>
-          Effect.logWarning("submodule checkpoint capture failed", { cwd: input.cwd, cause }),
+        Effect.catchIf(
+          (cause) => cause._tag !== "VcsCheckpointSizeLimitError",
+          skipSubmodule(input.cwd),
+        ),
+        // Removes the submodules' refs too, at once: a later one could outlast the caller.
+        Effect.tapErrorTag("VcsCheckpointSizeLimitError", () =>
+          checkpoints
+            .deleteCheckpointRefs({ cwd: input.cwd, checkpointRefs: [input.checkpointRef] })
+            .pipe(Effect.ignore, Effect.uninterruptible),
         ),
       );
       return range;

@@ -2593,6 +2593,58 @@ it.effect("sparse restore rewrites manual skip-worktree files and keeps exclusio
   }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
+it.effect("refuses a checkpoint when a submodule's new data is over the size limit", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const driver = yield* GitVcsDriver.makeVcsDriverShape({
+      checkpointNewObjectsMaxBytes: 8_192,
+    });
+    const makeRepository = Effect.fn("makeRepository")(function* (prefix: string) {
+      const cwd = yield* fs.makeTempDirectoryScoped({ prefix });
+      yield* runGit(cwd, ["init"]);
+      yield* runGit(cwd, ["config", "user.email", "test@test.com"]);
+      yield* runGit(cwd, ["config", "user.name", "Test"]);
+      yield* fs.writeFileString(path.join(cwd, "file.txt"), "original\n");
+      yield* runGit(cwd, ["add", "."]);
+      yield* runGit(cwd, ["commit", "-m", "initial"]);
+      return cwd;
+    });
+    const library = yield* makeRepository("t3-submodule-budget-library-");
+    const root = yield* makeRepository("t3-submodule-budget-root-");
+    yield* runGit(root, [
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      library,
+      "library",
+    ]);
+    yield* runGit(root, ["commit", "-m", "add library"]);
+    const submodule = path.join(root, "library");
+    const ref = (ordinal: number) =>
+      CheckpointRef.make(`refs/t3/checkpoints/submodule-budget/turn/${ordinal}`);
+    yield* driver.checkpoints.captureCheckpoint({ cwd: root, checkpointRef: ref(0) });
+
+    let state = 0x12345678;
+    const bytes = new Uint8Array(32_768);
+    for (let i = 0; i < bytes.length; i++) {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      bytes[i] = state >>> 24;
+    }
+    yield* fs.writeFile(path.join(submodule, "cache.bin"), bytes);
+    const error = yield* driver.checkpoints
+      .captureCheckpoint({ cwd: root, checkpointRef: ref(1) })
+      .pipe(Effect.flip);
+
+    assert.strictEqual(error._tag, "VcsCheckpointSizeLimitError");
+    for (const cwd of [root, submodule]) {
+      assert.isFalse(yield* driver.checkpoints.hasCheckpointRef({ cwd, checkpointRef: ref(1) }));
+      assert.isTrue(yield* driver.checkpoints.hasCheckpointRef({ cwd, checkpointRef: ref(0) }));
+    }
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
 it.effect("restores and deletes checkpoints inside populated submodules", () =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
