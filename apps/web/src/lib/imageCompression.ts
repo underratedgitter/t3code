@@ -574,6 +574,26 @@ export async function compressImageToByteLimit(
   };
 }
 
+// A file still in cloud storage answers no read until it downloads, which may be never.
+const IMAGE_PREPARE_TIMEOUT_MS = 60_000;
+
+async function unreadableIfStalled(
+  preparation: Promise<CompressImageFileResult>,
+): Promise<CompressImageFileResult> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stalled = new Promise<CompressImageFileResult>((resolve) => {
+    timer = setTimeout(
+      () => resolve({ ok: false, reason: "unreadable" }),
+      IMAGE_PREPARE_TIMEOUT_MS,
+    );
+  });
+  try {
+    return await Promise.race([preparation, stalled]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 const heicPreparations = new WeakMap<
   File,
   {
@@ -593,7 +613,7 @@ function prepareHeicImage(file: File, resize = true) {
     resolveThumbnail = resolve;
   });
   const image = heicPreparationQueue
-    .then(() => convertHeicImage(file, resolveThumbnail, resize))
+    .then(() => unreadableIfStalled(convertHeicImage(file, resolveThumbnail, resize)))
     .finally(() => resolveThumbnail(null));
   heicPreparationQueue = image.then(
     () => undefined,
@@ -679,7 +699,9 @@ export async function prepareImageForAttachment(
   options?: { resize?: boolean },
 ): Promise<CompressImageFileResult> {
   const resize = options?.resize ?? true;
-  if (!isHeicImageFile(file)) return compressImageToByteLimit(file, maxBytes, { resize });
+  if (!isHeicImageFile(file)) {
+    return unreadableIfStalled(compressImageToByteLimit(file, maxBytes, { resize }));
+  }
   const prepared = await prepareHeicImage(file, resize).image;
   if (!prepared.ok || prepared.file.size <= maxBytes) return prepared;
   const result = await compressImageToByteLimit(prepared.file, maxBytes, {

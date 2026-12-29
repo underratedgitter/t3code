@@ -242,6 +242,41 @@ describe("HEIC attachment preparation", () => {
   });
 });
 
+describe("a file that never answers a read", () => {
+  it("gives up as unreadable", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("createImageBitmap", () => new Promise<never>(() => {}));
+    try {
+      const result = prepareImageForAttachment(makeFile(4), 1024);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await expect(result).resolves.toEqual({ ok: false, reason: "unreadable" });
+    } finally {
+      vi.useRealTimers();
+      vi.stubGlobal("createImageBitmap", originalCreateImageBitmap);
+    }
+  });
+});
+
+describe("a HEIC file that never answers a read", () => {
+  it("does not hold up the next HEIC photo", async () => {
+    vi.useFakeTimers();
+    const { close } = stubCanvasPipeline(() => 4);
+    vi.mocked(createImageBitmap).mockRejectedValue(new Error("HEIC is not supported natively"));
+    mocks.heicTo
+      .mockReturnValueOnce(new Promise<never>(() => {}))
+      .mockResolvedValueOnce({ width: 4000, height: 3000, close });
+    try {
+      const stalled = prepareImageForAttachment(makeHeicFile({ name: "cloud.heic" }), 1024);
+      const next = prepareImageForAttachment(makeHeicFile({ name: "local.heic" }), 1024);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await expect(stalled).resolves.toEqual({ ok: false, reason: "unreadable" });
+      await expect(next).resolves.toMatchObject({ ok: true });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("attachment max edge", () => {
   const u32 = (n: number) => [(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff];
   const u16 = (n: number) => [(n >>> 8) & 0xff, n & 0xff];
