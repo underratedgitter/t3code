@@ -2756,6 +2756,45 @@ it.layer(
     }),
   );
 
+  it.effect("restores the modes a running program set before the retained history", () =>
+    Effect.gen(function* () {
+      const { manager, ptyAdapter } = yield* createManager();
+      yield* manager.open(openInput());
+      const process = ptyAdapter.processes[0]!;
+      const published = yield* Deferred.make<void>();
+      const unsubscribe = yield* manager.subscribe((event) =>
+        event.type === "output" && event.data.endsWith("9\n")
+          ? Deferred.succeed(published, undefined).pipe(Effect.asVoid)
+          : Effect.void,
+      );
+      process.emitData("\u001b[?1049h\u001b[?1;1000;1006;2004h");
+      // Past the five-line limit, so the settings above are evicted.
+      process.emitData("0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n");
+      yield* Deferred.await(published);
+      unsubscribe();
+
+      const attach = (maxHistoryBytes: number) =>
+        Stream.toPull(
+          manager.attachOutputStream({ ...openInput(), maxHistoryBytes }, "viewer"),
+        ).pipe(
+          Effect.flatten,
+          Effect.map((events) => {
+            const event = events.at(-1);
+            return event?.type === "snapshot" ? event.snapshot.history : "";
+          }),
+        );
+      const restore = "\u001b[?1049h\u001b[?1h\u001b[?1000h\u001b[?1006h\u001b[?2004h";
+
+      expect(yield* attach(1024)).toBe(`${restore}5\n6\n7\n8\n9\n`);
+      // The restored modes count against the viewer's budget.
+      expect(yield* attach(restore.length + 4)).toBe(`${restore}8\n9\n`);
+
+      // Clearing erases the text, not the modes the program is still in.
+      yield* manager.clear(openInput());
+      expect(yield* attach(1024)).toBe(restore);
+    }),
+  );
+
   it.effect("sends bounded attach streams only the history the client retains", () =>
     Effect.gen(function* () {
       const { manager, ptyAdapter } = yield* createManager();

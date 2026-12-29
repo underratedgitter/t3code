@@ -17,6 +17,11 @@ import {
   readTerminalOutputUpdate,
   terminalOutputText,
 } from "./terminalSession.ts";
+import {
+  appendOutput,
+  EMPTY_TERMINAL_OUTPUT_STATE,
+  terminalOutputReplay,
+} from "./terminalOutput.ts";
 
 const TARGET = {
   environmentId: EnvironmentId.make("env-local"),
@@ -217,6 +222,30 @@ describe("terminal session reducers", () => {
       for (const reader of readers) expect(reader.written).toMatch(replayable);
       expect(terminalOutputText(live.output)).toBe("OK");
     }
+  });
+
+  it("restores modes whose sequences were trimmed before a replay", () => {
+    let output = appendOutput(EMPTY_TERMINAL_OUTPUT_STATE, "\u001b[?1049h\u001b[?1000;2004h", 16);
+    output = appendOutput(output, "x".repeat(16), 16);
+    const replay = `\u001b[?1049h\u001b[?1000h\u001b[?2004h${"x".repeat(16)}`;
+
+    expect(terminalOutputReplay(output)).toBe(replay);
+    expect(readTerminalOutputUpdate(output, INITIAL_TERMINAL_OUTPUT_CURSOR)).toMatchObject({
+      type: "reset",
+      data: replay,
+    });
+
+    // A trim can cut a sequence in two; turning a mode off must still count.
+    output = appendOutput(output, "\u001b[?2004l", 16);
+    output = appendOutput(output, "y".repeat(13), 16);
+    expect(terminalOutputReplay(output)).toBe(`\u001b[?1049h\u001b[?1000h${"y".repeat(13)}`);
+  });
+
+  it("turns mouse reporting off when the program leaves the mode it switched to", () => {
+    let output = appendOutput(EMPTY_TERMINAL_OUTPUT_STATE, "\u001b[?1000h\u001b[?1002h", 16);
+    output = appendOutput(output, "\u001b[?1002l" + "x".repeat(16), 16);
+
+    expect(terminalOutputReplay(output)).toBe("x".repeat(16));
   });
 
   it("delivers all output when several events arrive before a renderer reads", () => {

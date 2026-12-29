@@ -52,6 +52,12 @@ import { SpawnExecutableResolution, mergePathEntries } from "@t3tools/shared/she
 
 import { acpRegistryManagedBinaryDirectories } from "@t3tools/provider-acp-registry/server/AcpRegistrySupport";
 import { getTerminalLabel } from "@t3tools/shared/terminalLabels";
+import {
+  DEFAULT_TERMINAL_MODES,
+  terminalModesAfter,
+  terminalModesRestore,
+  type TerminalModes,
+} from "@t3tools/shared/terminalModes";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -1233,6 +1239,8 @@ export class BoundedTerminalHistory {
   // The terminal parser's state at the first retained code unit, which is where a replay starts.
   private sequenceState = TERMINAL_SEQUENCE_GROUND;
   private cachedValue: string | null = "";
+  // The modes set by output that has been evicted.
+  private evictedModes = DEFAULT_TERMINAL_MODES;
   private generation = 0;
   private appendedLength = 0;
 
@@ -1314,6 +1322,7 @@ export class BoundedTerminalHistory {
   private discardChunk(): void {
     const first = this.chunks[this.start]!;
     this.sequenceState = terminalSequenceStateAfter(this.sequenceState, first.data);
+    this.evictedModes = terminalModesAfter(this.evictedModes, first.data);
     this.byteLength -= first.byteLength;
     this.lineBreaks -= first.lineBreaks;
     this.chunks[this.start++] = undefined;
@@ -1326,6 +1335,7 @@ export class BoundedTerminalHistory {
       return;
     }
     this.sequenceState = terminalSequenceStateAfter(this.sequenceState, first.data, 0, offset);
+    this.evictedModes = terminalModesAfter(this.evictedModes, first.data.slice(0, offset));
     first.data = first.data.slice(offset);
     first.byteLength -= byteLength;
     first.lineBreaks -= lineBreaks;
@@ -1398,7 +1408,15 @@ export class BoundedTerminalHistory {
     this.lineBreaks = 0;
     this.lastCodeUnit = undefined;
     this.sequenceState = TERMINAL_SEQUENCE_GROUND;
+    this.evictedModes = DEFAULT_TERMINAL_MODES;
     this.cachedValue = "";
+  }
+
+  /** Clears a running program's output, which leaves the modes it set in effect. */
+  clearText(): void {
+    const modes = this.modesAt(this.chunks.length);
+    this.clear();
+    this.evictedModes = modes;
   }
 
   persistenceUpdate(previous?: TerminalHistoryPersistenceCursor) {
@@ -1456,12 +1474,24 @@ export class BoundedTerminalHistory {
   }
 
   /** Return at least the final `maxBytes` UTF-8 bytes without flattening earlier chunks. */
-  tail(maxBytes: number): { readonly history: string; readonly prefixState: number } {
-    if (this.cachedValue !== null || this.byteLength <= maxBytes) {
-      return { history: this.value(), prefixState: this.sequenceState };
-    }
+  tail(maxBytes: number): {
+    readonly history: string;
+    readonly prefixState: number;
+    /** The modes in effect where `history` starts. */
+    readonly modes: TerminalModes;
+  } {
+    const whole = () => ({
+      history: this.value(),
+      prefixState: this.sequenceState,
+      modes: this.evictedModes,
+    });
+    if (this.cachedValue !== null || this.byteLength <= maxBytes) return whole();
     if (maxBytes <= 0) {
-      return { history: "", prefixState: this.sequenceStateAt(this.chunks.length) };
+      return {
+        history: "",
+        prefixState: this.sequenceStateAt(this.chunks.length),
+        modes: this.modesAt(this.chunks.length),
+      };
     }
     let collected = 0;
     let firstKept = this.chunks.length;
@@ -1469,15 +1499,21 @@ export class BoundedTerminalHistory {
       firstKept -= 1;
       collected += this.chunks[firstKept]!.byteLength;
     }
-    if (firstKept === this.start) {
-      return { history: this.value(), prefixState: this.sequenceState };
-    }
+    if (firstKept === this.start) return whole();
     const prefixState = this.sequenceStateAt(firstKept);
     const history = this.chunks
       .slice(firstKept)
       .map((chunk) => chunk!.data)
       .join("");
-    return { history, prefixState };
+    return { history, prefixState, modes: this.modesAt(firstKept) };
+  }
+
+  private modesAt(endChunk: number): TerminalModes {
+    let modes = this.evictedModes;
+    for (let index = this.start; index < endChunk; index += 1) {
+      modes = terminalModesAfter(modes, this.chunks[index]!.data);
+    }
+    return modes;
   }
 
   value(): string {
@@ -1494,7 +1530,7 @@ export class BoundedTerminalHistory {
 // flags. A 1049 round trip preserves the main cursor, text, and scrollback.
 const INHERITED_INPUT_RESET =
   "\u001b[?1049h\u001b[<100u\u001b[=0;1u\u001b[?1049l" +
-  "\u001b[?1;9;66;67;1000;1002;1003;1004;1005;1006;1015;2004l" +
+  "\u001b[?1;9;66;67;1000;1002;1003;1004;1005;1006;1015;1016;2004l" +
   "\u001b[?25;1035;1036h\u001b[<100u\u001b[=0;1u\u001b[>4m";
 
 function neutralizeInheritedHistory(history: string, maxLines: number, maxBytes: number): string {
@@ -1763,10 +1799,7 @@ function snapshotHistory(
 ) {
   const held = String(session.pendingHistoryControlSequence);
   const oversized = held.startsWith(OVERSIZED_SEQUENCE);
-  const { history, prefixState } =
-    maxHistoryBytes === undefined
-      ? { history: session.history.value(), prefixState: TERMINAL_SEQUENCE_GROUND }
-      : session.history.tail(maxHistoryBytes);
+  const { history, prefixState, modes } = session.history.tail(maxHistoryBytes ?? Infinity);
   // A long CSI compacts into a faithful replay, so only strings and oversized prefixes are omitted.
   const base =
     !supportsSnapshotSequenceState ||
@@ -1787,13 +1820,31 @@ function snapshotHistory(
             ? { history: closedHistory }
             : { history: closedHistory, historySequenceState: state };
         })();
+  // Puts back the modes set before the text the viewer gets, within the viewer's budget.
+  const restoreAfter = (omitted: number) =>
+    terminalModesRestore(terminalModesAfter(modes, base.history.slice(0, omitted)));
   if (maxHistoryBytes === undefined) {
-    return base;
+    return { ...base, history: restoreAfter(0) + base.history };
   }
-  const retained = retainTerminalSnapshotHistory(base.history, maxHistoryBytes, prefixState);
+  let retained = retainTerminalSnapshotHistory(base.history, maxHistoryBytes, prefixState);
+  let restore = restoreAfter(base.history.length - retained.history.length);
+  // Making room for the prefix can omit another mode and lengthen it.
+  while (restore.length + Buffer.byteLength(retained.history) > maxHistoryBytes) {
+    if (restore.length > maxHistoryBytes) {
+      restore = "";
+      break;
+    }
+    retained = retainTerminalSnapshotHistory(
+      base.history,
+      maxHistoryBytes - restore.length,
+      prefixState,
+    );
+    restore = restoreAfter(base.history.length - retained.history.length);
+  }
   return {
     ...base,
     ...(supportsSnapshotSequenceState ? retained : { history: retained.history }),
+    history: restore + retained.history,
   };
 }
 
@@ -5149,10 +5200,13 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
             break;
           }
           if (event?.type === "output") {
-            session.pendingHistoryControlSequence = sanitizeTerminalHistoryChunk(
+            const sanitized = sanitizeTerminalHistoryChunk(
               session.pendingHistoryControlSequence,
               event.data,
-            ).pendingControlSequence;
+            );
+            session.pendingHistoryControlSequence = sanitized.pendingControlSequence;
+            // Cleared below; appended so its mode changes are still tracked.
+            session.history.append(sanitized.visibleText);
           }
         }
         // Controls embedded in an unfinished CSI have already run before the clear.
@@ -5163,7 +5217,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
             "",
           );
         }
-        session.history.clear();
+        session.history.clearText();
         session.pendingProcessEvents = queuedExit ? [queuedExit] : [];
         session.pendingProcessEventIndex = 0;
         const eventStamp = advanceEventSequence(session);

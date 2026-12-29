@@ -6,6 +6,12 @@ import {
   terminalSequenceStateAfter,
   type TerminalSessionSnapshot,
 } from "@t3tools/contracts/terminal";
+import {
+  DEFAULT_TERMINAL_MODES,
+  terminalModesAfter,
+  terminalModesRestore,
+  type TerminalModes,
+} from "@t3tools/shared/terminalModes";
 
 export interface TerminalOutputChunk {
   readonly startOffset: number;
@@ -22,6 +28,8 @@ export interface TerminalOutputState {
   // The terminal parser's state at the first retained code unit. Trimming can cut a control
   // sequence, and a replay has to skip the rest of it instead of printing it.
   readonly sequenceState: number;
+  /** Modes set by output trimmed off the front, which a replay has to set again. */
+  readonly trimmedModes?: TerminalModes | undefined;
   /** Parser state of a prefix omitted after the snapshot history. */
   readonly pendingSnapshotSequenceState?: number | undefined;
   /** Chunks before this offset are replayed to emulators but are no longer displayed text. */
@@ -315,6 +323,10 @@ function appendRetainedOutput(
   const totalLen = currentLen + appendedLen;
   let retainedBytes = current.retainedBytes + appended.byteLength;
   let sequenceState = current.sequenceState;
+  let trimmedModes = current.trimmedModes;
+  const trim = (data: string) => {
+    trimmedModes = terminalModesAfter(trimmedModes ?? DEFAULT_TERMINAL_MODES, data);
+  };
   let firstRetainedIndex = 0;
   let replacedFirst: TerminalOutputChunk | undefined;
   while (retainedBytes > maxBufferBytes && firstRetainedIndex < totalLen) {
@@ -331,6 +343,7 @@ function appendRetainedOutput(
         0,
         first.data.length - trimmed.data.length,
       );
+      trim(first.data.slice(0, first.data.length - trimmed.data.length));
       retainedBytes -= first.byteLength - trimmed.byteLength;
       if (trimmed.byteLength > 0) {
         replacedFirst = trimmed;
@@ -340,6 +353,7 @@ function appendRetainedOutput(
       break;
     }
     sequenceState = terminalSequenceStateAfter(sequenceState, first.data);
+    trim(first.data);
     retainedBytes -= first.byteLength;
     firstRetainedIndex += 1;
   }
@@ -381,6 +395,7 @@ function appendRetainedOutput(
       for (let i = 0; i < excessChunks; i += 1) {
         const chunk = retainedChunks[i]!;
         sequenceState = terminalSequenceStateAfter(sequenceState, chunk.data);
+        trim(chunk.data);
         retainedBytes -= chunk.byteLength;
       }
       retainedChunks = retainedChunks.slice(excessChunks);
@@ -394,6 +409,7 @@ function appendRetainedOutput(
     resetVersion: current.resetVersion,
     nextOffset: appended.nextOffset,
     sequenceState,
+    trimmedModes,
     pendingSnapshotSequenceState: current.pendingSnapshotSequenceState,
     textStartOffset: current.textStartOffset,
   };
@@ -410,8 +426,14 @@ function resetOutput(
     0,
     Math.min(DEFAULT_TERMINAL_CHUNK_BYTES, Math.max(1, maxBufferBytes)),
   );
+  // A server that ignores the budget can send more than this viewer keeps.
+  const omitted = snapshot.history.length - retained.history.length;
   return {
     generation: current.generation,
+    trimmedModes:
+      omitted > 0
+        ? terminalModesAfter(DEFAULT_TERMINAL_MODES, snapshot.history.slice(0, omitted))
+        : undefined,
     chunks: reset.chunks,
     retainedBytes: reset.byteLength,
     resetVersion: current.resetVersion + 1,
@@ -465,10 +487,20 @@ export function withoutTerminalQueries(output: TerminalOutputState): TerminalOut
   return { ...output, chunks };
 }
 
+/** Sets the trimmed modes again, then replays `text` from `start`. */
+function replayFrom(output: TerminalOutputState, text: string, start: number): string {
+  // The part skipped here can finish a mode sequence that trimming cut in two.
+  const modes = terminalModesAfter(
+    output.trimmedModes ?? DEFAULT_TERMINAL_MODES,
+    text.slice(0, start),
+  );
+  return terminalModesRestore(modes) + text.slice(start);
+}
+
 /** Everything a fresh emulator replays: retained output from outside any control sequence. */
 export function terminalOutputReplay(output: TerminalOutputState): string {
   const text = output.chunks.map((chunk) => chunk.data).join("");
-  return text.slice(terminalSequenceEnd(output.sequenceState, text));
+  return replayFrom(output, text, terminalSequenceEnd(output.sequenceState, text));
 }
 
 /** The output as plain text, for surfaces that do not interpret escape sequences. */
@@ -500,7 +532,7 @@ export function readTerminalOutputUpdate(
     const start = terminalSequenceEnd(output.sequenceState, text);
     return {
       type: "reset",
-      data: text.slice(start),
+      data: replayFrom(output, text, start),
       cursor: {
         ...position,
         sequenceState: terminalSequenceStateAfter(output.sequenceState, text, 0, start),
