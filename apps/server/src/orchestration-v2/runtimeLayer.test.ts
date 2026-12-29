@@ -3984,6 +3984,11 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         const during = (yield* orchestrator.getThreadProjection(threadId)).thread;
         assert.isNull(during.settledOverride);
         assert.isNull(during.archivedAt);
+        // Clients must know before the run ends that its completion needs no alert.
+        assert.equal(
+          (yield* orchestrator.getThreadShell(threadId))?.latestRunSettlesThread === true,
+          action === "settle",
+        );
         const now = yield* DateTime.now;
         yield* eventSink.write({
           commandId: CommandId.make(`runtime-layer-${action}-after-run-completed`),
@@ -4045,6 +4050,95 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         const settled = (yield* orchestrator.getThreadProjection(threadId)).thread;
         assert.equal(settled.settledOverride, "settled");
       }),
+  );
+
+  it.effect.each(["message", "unsettle", "pull request watch"] as const)(
+    "announces an agent's run again after a %s cancels its pending settle",
+    (cancel) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+        const threadId = ThreadId.make(`runtime-layer-pending-settle-${cancel}`);
+        const thread = yield* queueTestThread(threadId);
+        yield* thread.send("finish", "user", true);
+        yield* threadManagement.closeThread({
+          action: "settle",
+          threadId,
+          commandId: CommandId.make(`${threadId}:settle`),
+          byOwnAgent: true,
+        });
+        const settles = orchestrator
+          .getThreadShell(threadId)
+          .pipe(Effect.map((shell) => shell?.latestRunSettlesThread));
+        assert.isTrue(yield* settles);
+
+        if (cancel === "message") yield* thread.send("one more thing", "user", false);
+        else if (cancel === "pull request watch") {
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request.watch",
+            commandId: CommandId.make(`${threadId}:watch`),
+            threadId,
+            host: "github.com",
+            repository: "pingdotgg/t3code",
+            number: 1,
+            watching: true,
+            link: {
+              url: "https://github.com/pingdotgg/t3code/pull/1",
+              repositoryWebUrl: "https://github.com/pingdotgg/t3code/pull/1",
+              source: "manual",
+            },
+          });
+        } else {
+          yield* orchestrator.dispatch({
+            type: "thread.unsettle",
+            commandId: CommandId.make(`${threadId}:unsettle`),
+            threadId,
+            reason: "user",
+          });
+        }
+
+        assert.isFalse(yield* settles);
+      }),
+  );
+
+  it.effect("keeps a run's alert when a steer the agent has not read blocks its settle", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+      const threadId = ThreadId.make("runtime-layer-settle-unread-steer");
+      const thread = yield* queueTestThread(threadId);
+      yield* thread.send("finish", "user", true);
+      const run = yield* thread.runFor("finish");
+      const now = yield* DateTime.now;
+      yield* eventSink.write({
+        events: [
+          turnItemUpdatedEvent(
+            "unread-steer",
+            makeTurnItem(threadId, TurnItemId.make("unread-steer"), now, {
+              type: "user_message",
+              runId: run.id,
+              status: "pending",
+              completedAt: null,
+              createdBy: "user",
+              creationSource: "web",
+              messageId: MessageId.make("unread-steer"),
+              inputIntent: "steer",
+              text: "one more thing",
+              attachments: [],
+            }),
+          ),
+        ],
+      });
+      yield* threadManagement.closeThread({
+        action: "settle",
+        threadId,
+        commandId: CommandId.make(`${threadId}:settle`),
+        byOwnAgent: true,
+      });
+
+      assert.isFalse((yield* orchestrator.getThreadShell(threadId))?.latestRunSettlesThread);
+    }),
   );
 
   it.effect("archives an agent's own thread when Stop ends its last subagent", () =>

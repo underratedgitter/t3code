@@ -2745,6 +2745,10 @@ export function threadShellFromProjection(
     latestRunBackgroundWake:
       latestRun != null && isBackgroundWakeRunForShell(latestRun, projection),
     latestRunQuiet: latestRun != null && isQuietRunForShell(latestRun, projection),
+    latestRunSettlesThread: settlesAfterLatestRun({
+      thread: projection.thread,
+      latestRunId: latestRun?.id ?? null,
+    }),
     latestRunPermissionDenied:
       latestRun?.status === "completed" && latestRun.permissionDenied === true,
     activeRunId: activeRun?.id ?? null,
@@ -2998,6 +3002,10 @@ function shellStatusFromStoredRunStatus(status: string | null): OrchestrationV2S
   }
 }
 
+function settlesAfterLatestRun(state: Pick<ShellThreadState, "thread" | "latestRunId">) {
+  return state.latestRunId !== null && state.thread.settleAfterRunId === state.latestRunId;
+}
+
 function shellFromState(input: {
   readonly state: ShellThreadState;
   readonly visibleItemCount: number;
@@ -3054,6 +3062,7 @@ function shellFromState(input: {
     latestRunStopRequested: input.state.latestRunStopRequested,
     latestRunBackgroundWake: input.state.latestRunBackgroundWake,
     latestRunQuiet: input.state.latestRunQuiet,
+    latestRunSettlesThread: settlesAfterLatestRun(input.state),
     latestRunPermissionDenied: input.state.latestRunPermissionDenied,
     activeRunId: input.state.activeRunId,
     blockedOnThreadWait: input.state.blockedOnThreadWait,
@@ -14843,6 +14852,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               latestRunStopRequested: state.latestRunStopRequested,
               latestRunBackgroundWake: state.latestRunBackgroundWake,
               latestRunQuiet: state.latestRunQuiet,
+              latestRunSettlesThread: settlesAfterLatestRun(state),
               pendingRuntimeRequest: state.pendingRuntimeRequest,
               pendingBackgroundTasks: state.pendingBackgroundTasks,
               runningSubagentCount: state.runningSubagentCount,

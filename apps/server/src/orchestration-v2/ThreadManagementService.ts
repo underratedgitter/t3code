@@ -641,6 +641,8 @@ export interface ThreadManagementServiceShape {
     readonly projectId: ProjectId;
     readonly threadId: ThreadId;
     readonly runId: RunId;
+    /** Where the request was made, when the caller has written to the thread since. */
+    readonly requestedSequence?: number;
   }) => Effect.Effect<void, ThreadManagementFailure>;
   /** Settles or archives a thread; from its own running agent, only once the turn ends. */
   readonly closeThread: (input: {
@@ -2004,7 +2006,8 @@ const make = Effect.gen(function* () {
     "orchestrationV2.threadManagement.closeAfterRun",
   )(function* (input) {
     const requestedAt = yield* DateTime.now;
-    const requestedSequence = yield* orchestrator.getThreadEventSequence(input.threadId);
+    const requestedSequence =
+      input.requestedSequence ?? (yield* orchestrator.getThreadEventSequence(input.threadId));
     const { run } = yield* waitForThread({ ...input, timeoutMs: AFTER_RUN_WAIT_MS });
     if (run?.status !== "completed") return;
     // Closing now would cancel a restart's rerun of an earlier run's work, which the wait skips.
@@ -2156,12 +2159,37 @@ const make = Effect.gen(function* () {
   )(function* (input) {
     const shell = input.byOwnAgent ? yield* orchestrator.getThreadShell(input.threadId) : null;
     if (shell != null && shell.activeRunId !== null) {
+      const requestedSequence = yield* orchestrator.getThreadEventSequence(shell.id);
+      // Recorded before the run can end, so clients see it no later than the completed run. A steer
+      // the agent has not read yet will keep the thread open, so that run still needs its alert.
+      if (input.action === "settle") {
+        // A failed read skips the marker, which only costs an extra alert.
+        const unreadSteer = yield* getProjectThreadRecords(
+          { projectId: shell.projectId, threadId: shell.id },
+          ["turnItems"],
+          { turnItemRunIds: [shell.activeRunId], turnItemTypes: ["user_message"] },
+        ).pipe(
+          Effect.map(({ turnItems }) =>
+            turnItems.some((item) => item.type === "user_message" && item.status === "pending"),
+          ),
+          Effect.orElseSucceed(() => true),
+        );
+        if (!unreadSteer) {
+          yield* dispatch({
+            type: "thread.metadata.update",
+            commandId: CommandId.make(`${input.commandId}:pending`),
+            threadId: shell.id,
+            settleAfterRunId: shell.activeRunId,
+          });
+        }
+      }
       // Whatever cancels this request also cancels an older one, so only the newest waits.
       yield* closeAfterRun({
         action: input.action,
         projectId: shell.projectId,
         threadId: shell.id,
         runId: shell.activeRunId,
+        requestedSequence,
       }).pipe(
         Effect.ignoreCause({ log: true }),
         FiberMap.run(pendingCloses, `${input.action}:${shell.id}`),

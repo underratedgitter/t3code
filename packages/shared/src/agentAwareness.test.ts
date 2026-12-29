@@ -27,6 +27,7 @@ describe("projectThreadAwarenessV2", () => {
         | "activityRunStatus"
         | "latestRunBackgroundWake"
         | "latestRunStopRequested"
+        | "latestRunSettlesThread"
         | "status"
         | "pendingBackgroundTasks"
         | "pendingRuntimeRequest"
@@ -70,6 +71,16 @@ describe("projectThreadAwarenessV2", () => {
         }),
       })?.phase,
     ).toBe(phase);
+  });
+
+  it("has no result to announce for a run that settles its own thread", () => {
+    expect(
+      projectThreadAwarenessV2({
+        environmentId: "env-1" as EnvironmentId,
+        project,
+        thread: v2Thread({ status: "completed", latestRunSettlesThread: true }),
+      }),
+    ).toBeNull();
   });
 
   it.each([
